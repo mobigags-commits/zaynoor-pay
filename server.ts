@@ -113,11 +113,66 @@ function isSafeWebhookUrl(rawUrl: string): boolean {
 function getBaseAppUrl(req: Request): string {
   const envUrl = process.env.APP_URL?.trim();
   if (envUrl && envUrl.startsWith('http')) {
-    return envUrl.replace(/\/+$/, '');
+    try {
+      const parsed = new URL(envUrl);
+      const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+      if (!isLocal && parsed.protocol === 'http:') {
+        parsed.protocol = 'https:';
+      }
+      return parsed.origin;
+    } catch {
+      return envUrl.replace(/\/+$/, '');
+    }
   }
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'http';
-  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0] || req.headers.host || `localhost:${PORT}`;
-  return `${proto}://${host}`;
+  const hostRaw = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.headers.host || `localhost:${PORT}`;
+  const isLocalHost = hostRaw.startsWith('localhost') || hostRaw.startsWith('127.0.0.1') || hostRaw.startsWith('0.0.0.0');
+  const rawProto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+  const proto = isLocalHost ? rawProto : 'https';
+  return `${proto}://${hostRaw}`;
+}
+
+interface ApiKeyRequest extends Request {
+  merchantUserId?: string;
+  merchantEmail?: string;
+  merchantMode?: 'sandbox' | 'live';
+}
+
+function requireMerchantApiKey(req: ApiKeyRequest, res: Response, next: NextFunction): void {
+  const headerKey =
+    (typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '') ||
+    (req.headers.authorization?.startsWith('Bearer zp_')
+      ? req.headers.authorization.slice('Bearer '.length).trim()
+      : '');
+
+  if (!headerKey || (!headerKey.startsWith('zp_live_sk_') && !headerKey.startsWith('zp_test_sk_'))) {
+    res.status(401).json({
+      error: 'Valid Merchant Secret Key required in X-API-Key or Authorization: Bearer zp_... header',
+    });
+    return;
+  }
+
+  const incomingHash = Buffer.from(hashApiSecret(headerKey), 'hex');
+  const db = getDb();
+  const matched = db.merchants.find((m) => {
+    const storedHash = Buffer.from(m.secretKeyHash, 'hex');
+    return storedHash.length === incomingHash.length && crypto.timingSafeEqual(storedHash, incomingHash);
+  });
+
+  if (!matched) {
+    res.status(401).json({ error: 'Invalid or revoked Merchant Secret Key' });
+    return;
+  }
+
+  const owner = db.users.find((u) => u.id === matched.userId);
+  if (!owner) {
+    res.status(401).json({ error: 'Merchant account not found' });
+    return;
+  }
+
+  req.merchantUserId = owner.id;
+  req.merchantEmail = owner.email;
+  req.merchantMode = matched.mode;
+  next();
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -706,8 +761,8 @@ app.post('/api/payment-links', requireAuth, async (req: AuthedRequest, res) => {
   }
 
   const slug = crypto.randomBytes(5).toString('hex');
-  const url = `${getBaseAppUrl(req)}/?pay=${slug}&amount=${amount}&curr=${currency}`;
-  const qrPayload = `zaynoorpay://pay?slug=${slug}&amount=${amount}&currency=${currency}`;
+  const url = `${getBaseAppUrl(req)}/pay/${slug}`;
+  const qrPayload = `${getBaseAppUrl(req)}/pay/${slug}`;
 
   const link = await mutateDb((db) => {
     const rec = {
@@ -1171,7 +1226,7 @@ app.post('/api/merchant/sessions', requireAuth, async (req: AuthedRequest, res) 
       description,
       paymentMethods: ['raast', 'card', 'bank_transfer'],
       status: 'open' as const,
-      checkoutUrl: `${getBaseAppUrl(req)}/?session=${id}`,
+      checkoutUrl: `${getBaseAppUrl(req)}/checkout/${id}`,
       createdAt: new Date().toISOString(),
     };
     db.checkoutSessions.unshift(rec);
@@ -1394,10 +1449,432 @@ app.get('/api/audit-logs', requireAuth, (req: AuthedRequest, res) => {
   res.json({ logs });
 });
 
+// ==================== PUBLIC HOSTED CHECKOUT & PAYMENT LINKS ====================
+app.get('/api/public/pay/:slug', (req, res) => {
+  const slug = sanitizeText(req.params.slug, 40);
+  if (!/^[a-zA-Z0-9_-]+$/.test(slug)) {
+    res.status(400).json({ error: 'Invalid payment link slug' });
+    return;
+  }
+  const db = getDb();
+  const link = db.paymentLinks.find((l) => l.slug === slug);
+  if (!link) {
+    res.status(404).json({ error: 'Payment link not found' });
+    return;
+  }
+  const merchant = db.users.find((u) => u.id === link.userId);
+  res.json({
+    checkout: {
+      kind: 'payment_link',
+      id: link.id,
+      slug: link.slug,
+      amount: link.amount,
+      currency: link.currency,
+      description: link.description,
+      status: link.status,
+      paymentMethods: ['raast', 'card', 'bank_transfer'],
+      merchantName: merchant?.businessName || 'ZaynoorPay Merchant',
+      url: link.url,
+      createdAt: link.createdAt,
+      paidAt: link.paidAt,
+      transactionId: link.transactionId,
+    },
+  });
+});
+
+app.post('/api/public/pay/:slug/complete', async (req, res) => {
+  const slug = sanitizeText(req.params.slug, 40);
+  if (!/^[a-zA-Z0-9_-]+$/.test(slug)) {
+    res.status(400).json({ error: 'Invalid payment link slug' });
+    return;
+  }
+  const payerName = sanitizeText(req.body?.payerName, 80) || 'Verified Customer';
+  const method = sanitizeText(req.body?.method, 30) || 'Raast Instant';
+
+  const result = await mutateDb((db) => {
+    const link = db.paymentLinks.find((l) => l.slug === slug);
+    if (!link) return { error: 'Payment link not found', status: 404 as const };
+    if (link.status !== 'active') return { error: `This payment link is ${link.status}`, status: 409 as const };
+
+    let wallet = db.wallets.find((w) => w.userId === link.userId && w.currency === link.currency);
+    if (!wallet) {
+      wallet = { userId: link.userId, currency: link.currency, balance: 0, updatedAt: new Date().toISOString() };
+      db.wallets.push(wallet);
+    }
+    wallet.balance = Math.round((wallet.balance + link.amount) * 100) / 100;
+    wallet.updatedAt = new Date().toISOString();
+
+    const txn = {
+      id: `TXN-${Math.floor(100000 + Math.random() * 899999)}`,
+      userId: link.userId,
+      type: 'incoming' as const,
+      title: `Hosted Link: ${link.description}`,
+      recipientOrSender: payerName,
+      amount: link.amount,
+      currency: link.currency,
+      date: formatDbDate(),
+      status: 'completed' as const,
+      category: 'merchant' as const,
+      rail: method,
+      fee: 0,
+      reference: link.id,
+    };
+    db.transactions.unshift(txn);
+    link.status = 'paid';
+    link.paidAt = new Date().toISOString();
+    link.transactionId = txn.id;
+
+    appendAuditLog(db, {
+      userId: link.userId,
+      userEmail: payerName,
+      action: 'public_link.paid',
+      category: 'merchant',
+      summary: `Public HTTPS payment completed for ${link.id} (+${link.amount} ${link.currency} via ${method})`,
+    });
+    return {
+      receipt: {
+        transactionId: txn.id,
+        reference: link.id,
+        amount: link.amount,
+        currency: link.currency,
+        description: link.description,
+        method,
+        payerName,
+        paidAt: link.paidAt,
+      },
+    };
+  });
+
+  if ('error' in result) {
+    res.status(result.status ?? 400).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.get('/api/public/checkout/:id', (req, res) => {
+  const id = sanitizeText(req.params.id, 40);
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    res.status(400).json({ error: 'Invalid checkout session id' });
+    return;
+  }
+  const db = getDb();
+  const session = db.checkoutSessions.find((s) => s.id === id);
+  if (!session) {
+    res.status(404).json({ error: 'Checkout session not found' });
+    return;
+  }
+  const merchant = db.users.find((u) => u.id === session.userId);
+  res.json({
+    checkout: {
+      kind: 'checkout_session',
+      id: session.id,
+      amount: session.amount,
+      currency: session.currency,
+      description: session.description,
+      status: session.status,
+      paymentMethods: session.paymentMethods,
+      merchantName: merchant?.businessName || 'ZaynoorPay Merchant',
+      url: session.checkoutUrl,
+      createdAt: session.createdAt,
+      paidAt: session.settledAt,
+      transactionId: session.transactionId,
+    },
+  });
+});
+
+app.post('/api/public/checkout/:id/complete', async (req, res) => {
+  const id = sanitizeText(req.params.id, 40);
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    res.status(400).json({ error: 'Invalid checkout session id' });
+    return;
+  }
+  const payerName = sanitizeText(req.body?.payerName, 80) || 'Checkout Customer';
+  const method = sanitizeText(req.body?.method, 30) || 'Raast Instant';
+
+  const result = await mutateDb((db) => {
+    const session = db.checkoutSessions.find((s) => s.id === id);
+    if (!session) return { error: 'Checkout session not found', status: 404 as const };
+    if (session.status !== 'open') return { error: `This checkout session is ${session.status}`, status: 409 as const };
+
+    let wallet = db.wallets.find((w) => w.userId === session.userId && w.currency === session.currency);
+    if (!wallet) {
+      wallet = { userId: session.userId, currency: session.currency, balance: 0, updatedAt: new Date().toISOString() };
+      db.wallets.push(wallet);
+    }
+    wallet.balance = Math.round((wallet.balance + session.amount) * 100) / 100;
+    wallet.updatedAt = new Date().toISOString();
+
+    const txn = {
+      id: `TXN-${Math.floor(100000 + Math.random() * 899999)}`,
+      userId: session.userId,
+      type: 'incoming' as const,
+      title: `Checkout Session: ${session.description}`,
+      recipientOrSender: payerName,
+      amount: session.amount,
+      currency: session.currency,
+      date: formatDbDate(),
+      status: 'completed' as const,
+      category: 'merchant' as const,
+      rail: method,
+      fee: 0,
+      reference: session.id,
+    };
+    db.transactions.unshift(txn);
+    session.status = 'paid';
+    session.settledAt = new Date().toISOString();
+    session.transactionId = txn.id;
+
+    appendAuditLog(db, {
+      userId: session.userId,
+      userEmail: payerName,
+      action: 'public_checkout.paid',
+      category: 'merchant',
+      summary: `Public HTTPS checkout completed for ${session.id} (+${session.amount} ${session.currency} via ${method})`,
+    });
+    return {
+      receipt: {
+        transactionId: txn.id,
+        reference: session.id,
+        amount: session.amount,
+        currency: session.currency,
+        description: session.description,
+        method,
+        payerName,
+        paidAt: session.settledAt,
+      },
+    };
+  });
+
+  if ('error' in result) {
+    res.status(result.status ?? 400).json({ error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+// ==================== PUBLIC HTTPS MERCHANT REST API v1 ====================
+app.get('/api/v1/health', (req, res) => {
+  const baseUrl = getSafePublicBaseUrl(req);
+  res.json({
+    ok: true,
+    apiVersion: 'v1',
+    protocol: 'https',
+    baseUrl,
+    openApiSpec: `${baseUrl}/api/v1/openapi.json`,
+    sitemap: `${baseUrl}/sitemap.xml`,
+    robots: `${baseUrl}/robots.txt`,
+    authentication: 'Pass Merchant Secret Key via X-API-Key header or Authorization: Bearer zp_..._sk_...',
+    endpoints: [
+      { method: 'GET', path: '/api/v1/health', auth: 'public' },
+      { method: 'GET', path: '/api/v1/openapi.json', auth: 'public' },
+      { method: 'GET', path: '/api/v1/wallets', auth: 'api_key' },
+      { method: 'GET', path: '/api/v1/transactions', auth: 'api_key' },
+      { method: 'GET', path: '/api/v1/links', auth: 'api_key' },
+      { method: 'POST', path: '/api/v1/links', auth: 'api_key' },
+      { method: 'POST', path: '/api/v1/checkout/sessions', auth: 'api_key' },
+      { method: 'GET', path: '/api/v1/checkout/sessions/:id', auth: 'api_key' },
+      { method: 'GET', path: '/api/public/pay/:slug', auth: 'public' },
+      { method: 'POST', path: '/api/public/pay/:slug/complete', auth: 'public' },
+      { method: 'GET', path: '/api/public/checkout/:id', auth: 'public' },
+      { method: 'POST', path: '/api/public/checkout/:id/complete', auth: 'public' },
+    ],
+  });
+});
+
+app.get('/api/v1/openapi.json', (req, res) => {
+  const baseUrl = getSafePublicBaseUrl(req);
+  res.json({
+    openapi: '3.0.3',
+    info: {
+      title: 'ZaynoorPay HTTPS Payments API',
+      version: '1.0.0',
+      description: 'Live HTTPS REST API for multi-currency wallets, hosted payment links, checkout sessions, and transaction ledger.',
+    },
+    servers: [{ url: baseUrl, description: 'ZaynoorPay HTTPS Endpoint' }],
+    components: {
+      securitySchemes: {
+        MerchantSecretKey: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'X-API-Key',
+        },
+      },
+    },
+    paths: {
+      '/api/v1/health': { get: { summary: 'API status and endpoint directory', responses: { '200': { description: 'OK' } } } },
+      '/api/v1/wallets': { get: { security: [{ MerchantSecretKey: [] }], summary: 'Get merchant wallet balances', responses: { '200': { description: 'Wallet balances' } } } },
+      '/api/v1/transactions': { get: { security: [{ MerchantSecretKey: [] }], summary: 'List merchant transactions', responses: { '200': { description: 'Transaction list' } } } },
+      '/api/v1/links': {
+        get: { security: [{ MerchantSecretKey: [] }], summary: 'List payment links', responses: { '200': { description: 'Links list' } } },
+        post: { security: [{ MerchantSecretKey: [] }], summary: 'Create HTTPS payment link', responses: { '201': { description: 'Payment link created' } } },
+      },
+      '/api/v1/checkout/sessions': {
+        post: { security: [{ MerchantSecretKey: [] }], summary: 'Create HTTPS checkout session', responses: { '201': { description: 'Session created' } } },
+      },
+      '/api/v1/checkout/sessions/{id}': {
+        get: { security: [{ MerchantSecretKey: [] }], summary: 'Get checkout session status', responses: { '200': { description: 'Session details' } } },
+      },
+    },
+  });
+});
+
+app.get('/api/v1/wallets', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  res.json(computeUserWalletsPayload(req.merchantUserId!));
+});
+
+app.get('/api/v1/transactions', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  const db = getDb();
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+  const list = db.transactions.filter((t) => t.userId === req.merchantUserId).slice(0, limit);
+  res.json({ transactions: list, total: list.length });
+});
+
+app.get('/api/v1/links', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  const db = getDb();
+  const links = db.paymentLinks.filter((l) => l.userId === req.merchantUserId);
+  res.json({ paymentLinks: links });
+});
+
+app.post('/api/v1/links', requireMerchantApiKey, async (req: ApiKeyRequest, res) => {
+  const amount = parsePositiveAmount(req.body?.amount);
+  const currency = sanitizeCurrency(req.body?.currency);
+  const description = sanitizeText(req.body?.description, 160) || 'ZaynoorPay API Invoice';
+  if (amount === null) {
+    res.status(400).json({ error: 'Valid positive amount is required' });
+    return;
+  }
+  const slug = crypto.randomBytes(5).toString('hex');
+  const url = `${getSafePublicBaseUrl(req)}/pay/${slug}`;
+  const link = await mutateDb((db) => {
+    const rec = {
+      id: `PL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: req.merchantUserId!,
+      slug,
+      url,
+      amount,
+      currency,
+      description,
+      status: 'active' as const,
+      qrPayload: url,
+      createdAt: new Date().toISOString(),
+    };
+    db.paymentLinks.unshift(rec);
+    appendAuditLog(db, {
+      userId: req.merchantUserId!,
+      userEmail: req.merchantEmail || 'api-key',
+      action: 'api_v1.link_create',
+      category: 'merchant',
+      summary: `Created HTTPS payment link ${rec.id} via API v1 (${amount} ${currency})`,
+    });
+    return rec;
+  });
+  res.status(201).json({ paymentLink: link });
+});
+
+app.post('/api/v1/checkout/sessions', requireMerchantApiKey, async (req: ApiKeyRequest, res) => {
+  const amount = parsePositiveAmount(req.body?.amount);
+  const currency = sanitizeCurrency(req.body?.currency);
+  const customerEmail = sanitizeText(req.body?.customerEmail, 120) || 'customer@example.com';
+  const description = sanitizeText(req.body?.description, 160) || 'HTTPS Checkout Order';
+  if (amount === null) {
+    res.status(400).json({ error: 'Valid positive amount is required' });
+    return;
+  }
+  const baseUrl = getSafePublicBaseUrl(req);
+  const session = await mutateDb((db) => {
+    const id = `cs_${crypto.randomBytes(6).toString('hex')}`;
+    const rec = {
+      id,
+      userId: req.merchantUserId!,
+      amount,
+      currency,
+      customerEmail,
+      description,
+      paymentMethods: ['raast', 'card', 'bank_transfer'],
+      status: 'open' as const,
+      checkoutUrl: `${baseUrl}/checkout/${id}`,
+      createdAt: new Date().toISOString(),
+    };
+    db.checkoutSessions.unshift(rec);
+    appendAuditLog(db, {
+      userId: req.merchantUserId!,
+      userEmail: req.merchantEmail || 'api-key',
+      action: 'api_v1.session_create',
+      category: 'merchant',
+      summary: `Created HTTPS checkout session ${id} via API v1 (${amount} ${currency})`,
+    });
+    return rec;
+  });
+  res.status(201).json({ session });
+});
+
+app.get('/api/v1/checkout/sessions/:id', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  const db = getDb();
+  const session = db.checkoutSessions.find(
+    (s) => s.id === req.params.id && s.userId === req.merchantUserId
+  );
+  if (!session) {
+    res.status(404).json({ error: 'Checkout session not found' });
+    return;
+  }
+  res.json({ session });
+});
+
 // Return JSON 404 for unknown API routes
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
 });
+
+// ==================== SEO: SITEMAP & ROBOTS ====================
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function getSafePublicBaseUrl(req: Request): string {
+  const raw = getBaseAppUrl(req);
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return 'https://ais-pre-7fxpx2f6jglwaavqbfw4bs-787765763288.asia-east1.run.app';
+    }
+    return parsed.origin;
+  } catch {
+    return 'https://ais-pre-7fxpx2f6jglwaavqbfw4bs-787765763288.asia-east1.run.app';
+  }
+}
+
+app.get('/sitemap.xml', (req, res) => {
+  const baseUrl = getSafePublicBaseUrl(req);
+  const lastMod = new Date().toISOString().slice(0, 10);
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>${escapeXml(baseUrl)}/</loc>
+    <lastmod>${escapeXml(lastMod)}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>
+`;
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.status(200).send(xml);
+});
+
+app.get('/robots.txt', (req, res) => {
+  const baseUrl = getSafePublicBaseUrl(req);
+  const body = `User-agent: *\nAllow: /\n\nSitemap: ${baseUrl}/sitemap.xml\n`;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.status(200).send(body);
+});
+
 
 // ==================== VITE / STATIC SERVING ====================
 async function startServer() {

@@ -244,4 +244,58 @@ export const api = {
 
   // Audit Logs
   getAuditLogs: (limit = 60) => request<{ logs: AuditLogEntry[] }>(`/api/audit-logs?limit=${limit}`),
+
+  // Public HTTPS Hosted Checkout & Payment Links
+  getPublicCheckout: (kind: 'pay' | 'checkout', idOrSlug: string) =>
+    request<{
+      checkout: {
+        kind: 'payment_link' | 'checkout_session';
+        id: string;
+        slug?: string;
+        amount: number;
+        currency: Currency;
+        description: string;
+        status: string;
+        paymentMethods: string[];
+        merchantName: string;
+        url: string;
+        createdAt: string;
+        paidAt?: string;
+        transactionId?: string;
+      };
+    }>(`/api/public/${kind}/${encodeURIComponent(idOrSlug)}`),
+  completePublicCheckout: (
+    kind: 'pay' | 'checkout',
+    idOrSlug: string,
+    payload: { payerName: string; method: string }
+  ) =>
+    request<{
+      receipt: {
+        transactionId: string;
+        reference: string;
+        amount: number;
+        currency: Currency;
+        description: string;
+        method: string;
+        payerName: string;
+        paidAt: string;
+      };
+    }>(`/api/public/${kind}/${encodeURIComponent(idOrSlug)}/complete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Public HTTPS API v1 discovery
+  v1Health: () =>
+    request<{
+      ok: boolean;
+      apiVersion: string;
+      protocol: string;
+      baseUrl: string;
+      openApiSpec: string;
+      sitemap: string;
+      robots: string;
+      authentication: string;
+      endpoints: Array<{ method: string; path: string; auth: string }>;
+    }>('/api/v1/health'),
 };

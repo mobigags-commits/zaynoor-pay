@@ -35,10 +35,13 @@ import {
   Play,
   Pause,
   X,
+  ExternalLink,
 } from 'lucide-react';
 import { api, setAuthToken } from './api';
 import { AuthGate } from './components/AuthGate';
 import { BackupTab } from './components/BackupTab';
+import { HttpsApiDirectory } from './components/HttpsApiDirectory';
+import { PublicCheckout } from './components/PublicCheckout';
 import { QrMatrix } from './components/QrMatrix';
 import type {
   AuditLogEntry,
@@ -73,7 +76,27 @@ const DEFAULT_WALLETS: WalletsResponse = {
   },
 };
 
+function detectPublicCheckoutRoute(): { kind: 'pay' | 'checkout'; id: string } | null {
+  if (typeof window === 'undefined') return null;
+  const path = window.location.pathname;
+  const payMatch = path.match(/^\/pay\/([a-zA-Z0-9_-]+)\/?$/);
+  if (payMatch) return { kind: 'pay', id: payMatch[1] };
+  const checkoutMatch = path.match(/^\/checkout\/([a-zA-Z0-9_-]+)\/?$/);
+  if (checkoutMatch) return { kind: 'checkout', id: checkoutMatch[1] };
+  const params = new URLSearchParams(window.location.search);
+  const payParam = params.get('pay');
+  if (payParam && /^[a-zA-Z0-9_-]+$/.test(payParam)) return { kind: 'pay', id: payParam };
+  const sessionParam = params.get('session');
+  if (sessionParam && /^[a-zA-Z0-9_-]+$/.test(sessionParam)) return { kind: 'checkout', id: sessionParam };
+  return null;
+}
+
 export default function App() {
+  // Public hosted checkout route (/pay/:slug or /checkout/:id)
+  const [publicRoute, setPublicRoute] = useState<{ kind: 'pay' | 'checkout'; id: string } | null>(() =>
+    detectPublicCheckoutRoute()
+  );
+
   // Boot & Auth state
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -588,6 +611,26 @@ export default function App() {
       toast('err', err instanceof Error ? err.message : 'CSV export failed');
     }
   };
+
+  const openPublicLink = (kind: 'pay' | 'checkout', id: string) => {
+    window.history.pushState({}, '', `/${kind}/${encodeURIComponent(id)}`);
+    setPublicRoute({ kind, id });
+  };
+
+  if (publicRoute) {
+    return (
+      <PublicCheckout
+        kind={publicRoute.kind}
+        targetId={publicRoute.id}
+        lang={lang}
+        onExit={() => {
+          window.history.pushState({}, '', '/');
+          setPublicRoute(null);
+          if (user) void loadAllWorkspaceData(user);
+        }}
+      />
+    );
+  }
 
   if (booting) {
     return (
@@ -1254,7 +1297,14 @@ export default function App() {
                           {pl.status}
                         </span>
                       </div>
-                      <div className="flex items-center justify-end gap-1.5">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          onClick={() => openPublicLink('pay', pl.slug)}
+                          className="px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[10px] flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          {lang === 'ur' ? 'لنک کھولیں' : 'Open'}
+                        </button>
                         <button
                           onClick={() => copyToClipboard(pl.url, pl.id)}
                           className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] flex items-center gap-1"
@@ -1692,15 +1742,31 @@ export default function App() {
                             {s.currency} {s.amount.toLocaleString()} • {s.status}
                           </div>
                         </div>
-                        {s.status === 'open' && (
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleSettleSession(s.id)}
-                            className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 font-semibold"
+                            onClick={() => openPublicLink('checkout', s.id)}
+                            className="px-2 py-1 rounded bg-indigo-500/20 text-indigo-300 font-semibold inline-flex items-center gap-1"
                           >
-                            Settle
+                            <ExternalLink className="w-2.5 h-2.5" /> Open
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(s.checkoutUrl, s.id)}
+                            className="px-2 py-1 rounded bg-slate-800 text-slate-200 font-semibold"
+                          >
+                            {copiedId === s.id ? 'Copied' : 'Copy'}
+                          </button>
+                          {s.status === 'open' && (
+                            <button
+                              type="button"
+                              onClick={() => handleSettleSession(s.id)}
+                              className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-300 font-semibold"
+                            >
+                              Settle
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1709,15 +1775,15 @@ export default function App() {
                 <div className="rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
                   <div className="bg-slate-900 px-4 py-2 border-b border-slate-800 flex items-center justify-between text-xs text-slate-400">
                     <span className="font-mono">zaynoor-checkout.js</span>
-                    <span className="text-[10px] uppercase font-mono text-emerald-400">Live Backend API</span>
+                    <span className="text-[10px] uppercase font-mono text-emerald-400">HTTPS REST API v1</span>
                   </div>
                   <pre className="p-4 text-[11px] font-mono text-emerald-300 overflow-x-auto leading-relaxed">
-{`// Create a real Checkout Session
-const res = await fetch('/api/merchant/sessions', {
+{`// Create a hosted HTTPS Checkout Session using Merchant Secret Key
+const res = await fetch('${typeof window !== 'undefined' ? window.location.origin : ''}/api/v1/checkout/sessions', {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',
-    'Authorization': 'Bearer <SESSION_TOKEN>',
+    'X-API-Key': process.env.ZAYNOOR_SECRET_KEY,
   },
   body: JSON.stringify({
     amount: ${sessionAmount || 45000},
@@ -1730,6 +1796,8 @@ const res = await fetch('/api/merchant/sessions', {
                 </div>
               </div>
             </div>
+
+            <HttpsApiDirectory lang={lang} />
           </div>
         )}
 
