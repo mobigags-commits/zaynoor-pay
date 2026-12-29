@@ -3,6 +3,7 @@ import type {
   BackupListResponse,
   BackupRecord,
   BackupSettings,
+  Beneficiary,
   CheckoutSession,
   Currency,
   Language,
@@ -13,6 +14,7 @@ import type {
   UserProfile,
   VirtualCard,
   WalletsResponse,
+  WebhookDeliveryEntry,
 } from './types';
 
 let inMemoryToken: string | null = null;
@@ -95,9 +97,21 @@ export const api = {
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   me: () => request<{ user: UserProfile }>('/api/auth/me'),
-  updateProfile: (payload: Partial<Pick<UserProfile, 'name' | 'businessName' | 'raastId' | 'preferredLanguage' | 'preferredCurrency'>>) =>
+  updateProfile: (
+    payload: Partial<
+      Pick<
+        UserProfile,
+        'name' | 'businessName' | 'raastId' | 'publicHandle' | 'hideBalance' | 'preferredLanguage' | 'preferredCurrency'
+      >
+    >
+  ) =>
     request<{ user: UserProfile }>('/api/auth/profile', {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    request<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 
@@ -137,6 +151,22 @@ export const api = {
     if (!res.ok) throw new Error('Failed to export CSV');
     return res.blob();
   },
+
+  // Beneficiaries
+  getBeneficiaries: () => request<{ beneficiaries: Beneficiary[] }>('/api/beneficiaries'),
+  createBeneficiary: (payload: {
+    name: string;
+    handleOrAccount: string;
+    bankOrRail: string;
+    defaultCurrency: Currency;
+    note?: string;
+  }) =>
+    request<{ beneficiary: Beneficiary }>('/api/beneficiaries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBeneficiary: (id: string) =>
+    request<{ ok: boolean }>(`/api/beneficiaries/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Payment Links
   getPaymentLinks: () => request<{ paymentLinks: PaymentLink[] }>('/api/payment-links'),
@@ -205,6 +235,14 @@ export const api = {
       `/api/merchant/sessions/${encodeURIComponent(id)}/settle`,
       { method: 'POST' }
     ),
+  deleteCheckoutSession: (id: string) =>
+    request<{ ok: boolean }>(`/api/merchant/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getWebhookLogs: () => request<{ logs: WebhookDeliveryEntry[] }>('/api/merchant/webhooks/logs'),
+  testWebhook: (event = 'webhook.test') =>
+    request<{ log: WebhookDeliveryEntry; error?: string }>('/api/merchant/webhooks/test', {
+      method: 'POST',
+      body: JSON.stringify({ event }),
+    }),
 
   // Backups & Restore
   getBackups: () => request<BackupListResponse>('/api/backups'),
@@ -281,6 +319,58 @@ export const api = {
         paidAt: string;
       };
     }>(`/api/public/${kind}/${encodeURIComponent(idOrSlug)}/complete`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Public HTTPS Receipt & Pay-Me Links
+  getPublicReceipt: (id: string) =>
+    request<{
+      receipt: {
+        id: string;
+        type: 'incoming' | 'outgoing' | 'conversion';
+        title: string;
+        amount: number;
+        currency: Currency;
+        date: string;
+        status: string;
+        category: string;
+        rail: string;
+        fee: number;
+        reference: string;
+        merchantName: string;
+        receiptUrl: string;
+      };
+    }>(`/api/public/receipt/${encodeURIComponent(id)}`),
+  getPublicPayMe: (handle: string) =>
+    request<{
+      profile: {
+        handle: string;
+        name: string;
+        businessName: string;
+        raastId: string;
+        currencies: Currency[];
+        url: string;
+      };
+    }>(`/api/public/me/${encodeURIComponent(handle)}`),
+  submitPublicPayMe: (
+    handle: string,
+    payload: { amount: number; currency: Currency; payerName: string; note: string; method: string }
+  ) =>
+    request<{
+      receipt: {
+        transactionId: string;
+        reference: string;
+        amount: number;
+        currency: Currency;
+        description: string;
+        method: string;
+        payerName: string;
+        merchantName: string;
+        paidAt: string;
+        receiptUrl: string;
+      };
+    }>(`/api/public/me/${encodeURIComponent(handle)}/pay`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

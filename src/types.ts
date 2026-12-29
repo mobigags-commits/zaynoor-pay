@@ -6,6 +6,7 @@ export type Tab =
   | 'merchant'
   | 'transactions'
   | 'backups'
+  | 'settings'
   | 'vercel-guide';
 export type Language = 'en' | 'ur';
 export type UserRole = 'admin' | 'user';
@@ -19,6 +20,9 @@ export interface UserProfile {
   raastId: string;
   preferredLanguage: Language;
   preferredCurrency: Currency;
+  hideBalance?: boolean;
+  publicHandle?: string;
+  payMeUrl?: string;
   createdAt: string;
 }
 
@@ -139,6 +143,8 @@ export interface BackupRecord {
     paymentLinks: number;
     cards: number;
     checkoutSessions: number;
+    beneficiaries?: number;
+    webhookLogs?: number;
     auditLogs: number;
   };
 }
@@ -159,6 +165,28 @@ export interface BackupListResponse {
     totalBackupsSizeBytes: number;
     backupCount: number;
   };
+}
+
+export interface Beneficiary {
+  id: string;
+  userId: string;
+  name: string;
+  handleOrAccount: string;
+  bankOrRail: string;
+  defaultCurrency: Currency;
+  note?: string;
+  createdAt: string;
+}
+
+export interface WebhookDeliveryEntry {
+  id: string;
+  userId: string;
+  event: string;
+  targetUrl: string;
+  status: 'delivered' | 'failed';
+  httpStatus?: number;
+  payloadSummary: string;
+  createdAt: string;
 }
 
 export interface AuditLogEntry {

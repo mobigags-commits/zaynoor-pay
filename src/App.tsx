@@ -36,16 +36,22 @@ import {
   Pause,
   X,
   ExternalLink,
+  Settings,
+  Users,
 } from 'lucide-react';
 import { api, setAuthToken } from './api';
 import { AuthGate } from './components/AuthGate';
 import { BackupTab } from './components/BackupTab';
 import { HttpsApiDirectory } from './components/HttpsApiDirectory';
 import { PublicCheckout } from './components/PublicCheckout';
+import { PublicPayMe } from './components/PublicPayMe';
+import { PublicReceipt } from './components/PublicReceipt';
 import { QrMatrix } from './components/QrMatrix';
+import { SettingsTab } from './components/SettingsTab';
 import type {
   AuditLogEntry,
   BackupListResponse,
+  Beneficiary,
   CheckoutSession,
   Currency,
   Language,
@@ -57,6 +63,7 @@ import type {
   UserProfile,
   VirtualCard,
   WalletsResponse,
+  WebhookDeliveryEntry,
 } from './types';
 
 const DEFAULT_WALLETS: WalletsResponse = {
@@ -76,26 +83,48 @@ const DEFAULT_WALLETS: WalletsResponse = {
   },
 };
 
-function detectPublicCheckoutRoute(): { kind: 'pay' | 'checkout'; id: string } | null {
+const VALID_TABS: Tab[] = ['overview', 'send', 'cards', 'merchant', 'transactions', 'backups', 'settings', 'vercel-guide'];
+const WEBHOOK_EVENT_OPTIONS = [
+  'payment.succeeded',
+  'payment.failed',
+  'transfer.completed',
+  'card.frozen',
+];
+
+type PublicRoute = { kind: 'pay' | 'checkout' | 'receipt' | 'me'; id: string };
+
+function detectPublicRoute(): PublicRoute | null {
   if (typeof window === 'undefined') return null;
   const path = window.location.pathname;
   const payMatch = path.match(/^\/pay\/([a-zA-Z0-9_-]+)\/?$/);
   if (payMatch) return { kind: 'pay', id: payMatch[1] };
   const checkoutMatch = path.match(/^\/checkout\/([a-zA-Z0-9_-]+)\/?$/);
   if (checkoutMatch) return { kind: 'checkout', id: checkoutMatch[1] };
+  const receiptMatch = path.match(/^\/receipt\/([a-zA-Z0-9_-]+)\/?$/);
+  if (receiptMatch) return { kind: 'receipt', id: receiptMatch[1] };
+  const meMatch = path.match(/^\/me\/([a-zA-Z0-9_-]+)\/?$/);
+  if (meMatch) return { kind: 'me', id: meMatch[1] };
   const params = new URLSearchParams(window.location.search);
   const payParam = params.get('pay');
   if (payParam && /^[a-zA-Z0-9_-]+$/.test(payParam)) return { kind: 'pay', id: payParam };
   const sessionParam = params.get('session');
   if (sessionParam && /^[a-zA-Z0-9_-]+$/.test(sessionParam)) return { kind: 'checkout', id: sessionParam };
+  const receiptParam = params.get('receipt');
+  if (receiptParam && /^[a-zA-Z0-9_-]+$/.test(receiptParam)) return { kind: 'receipt', id: receiptParam };
+  const meParam = params.get('me');
+  if (meParam && /^[a-zA-Z0-9_-]+$/.test(meParam)) return { kind: 'me', id: meParam };
   return null;
 }
 
+function detectInitialTab(): Tab {
+  if (typeof window === 'undefined') return 'overview';
+  const param = new URLSearchParams(window.location.search).get('tab') as Tab | null;
+  return param && VALID_TABS.includes(param) ? param : 'overview';
+}
+
 export default function App() {
-  // Public hosted checkout route (/pay/:slug or /checkout/:id)
-  const [publicRoute, setPublicRoute] = useState<{ kind: 'pay' | 'checkout'; id: string } | null>(() =>
-    detectPublicCheckoutRoute()
-  );
+  // Public hosted routes (/pay/:slug, /checkout/:id, /receipt/:id, /me/:handle)
+  const [publicRoute, setPublicRoute] = useState<PublicRoute | null>(() => detectPublicRoute());
 
   // Boot & Auth state
   const [booting, setBooting] = useState(true);
@@ -105,21 +134,36 @@ export default function App() {
 
   // Navigation & UI state
   const [lang, setLang] = useState<Language>('ur');
-  const [activeTab, setActiveTab] = useState<Tab>('overview');
+  const [activeTab, setActiveTabState] = useState<Tab>(() => detectInitialTab());
   const [activeCurrency, setActiveCurrency] = useState<Currency>('PKR');
   const [showBalance, setShowBalance] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [globalToast, setGlobalToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const setActiveTab = useCallback((tab: Tab) => {
+    setActiveTabState(tab);
+    if (typeof window !== 'undefined' && !window.location.pathname.match(/^\/(pay|checkout|receipt|me)\//)) {
+      const url = new URL(window.location.href);
+      if (tab === 'overview') {
+        url.searchParams.delete('tab');
+      } else {
+        url.searchParams.set('tab', tab);
+      }
+      window.history.replaceState({}, '', `${url.pathname}${url.search}`);
+    }
+  }, []);
+
   // Live Backend Data
   const [walletsData, setWalletsData] = useState<WalletsResponse>(DEFAULT_WALLETS);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [beneficiaries, setBeneficiaries] = useState<Beneficiary[]>([]);
   const [paymentLinks, setPaymentLinks] = useState<PaymentLink[]>([]);
   const [cards, setCards] = useState<VirtualCard[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [revealedCard, setRevealedCard] = useState<RevealedCardDetails | null>(null);
   const [merchantSettings, setMerchantSettings] = useState<MerchantSettings | null>(null);
   const [checkoutSessions, setCheckoutSessions] = useState<CheckoutSession[]>([]);
+  const [webhookLogs, setWebhookLogs] = useState<WebhookDeliveryEntry[]>([]);
   const [backupData, setBackupData] = useState<BackupListResponse | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
@@ -152,14 +196,22 @@ export default function App() {
   const [linkDesc, setLinkDesc] = useState('Payment for E-Commerce Order #8821');
   const [linkBusy, setLinkBusy] = useState(false);
 
+  // Saved Beneficiaries Form
+  const [showAddBenForm, setShowAddBenForm] = useState(false);
+  const [newBenName, setNewBenName] = useState('');
+  const [newBenHandle, setNewBenHandle] = useState('');
+  const [newBenRail, setNewBenRail] = useState('Raast');
+
   // Cards Controls
   const [newCardLabel, setNewCardLabel] = useState('');
   const [showNewCardForm, setShowNewCardForm] = useState(false);
+  const [cardLabelDraft, setCardLabelDraft] = useState('');
   const [cardLimitDraft, setCardLimitDraft] = useState(250000);
   const [cardBusy, setCardBusy] = useState(false);
 
   // Merchant Form
   const [webhookInput, setWebhookInput] = useState('');
+  const [webhookTestBusy, setWebhookTestBusy] = useState(false);
   const [sessionAmount, setSessionAmount] = useState('45000');
   const [sessionEmail, setSessionEmail] = useState('buyer@example.com');
   const [sessionDesc, setSessionDesc] = useState('API Checkout Order');
@@ -228,25 +280,32 @@ export default function App() {
   const loadAllWorkspaceData = useCallback(
     async (currentUser: UserProfile) => {
       try {
-        const [wRes, tRes, plRes, cRes, mRes, sRes] = await Promise.all([
+        const [wRes, tRes, bRes, plRes, cRes, mRes, sRes, whRes] = await Promise.all([
           api.getWallets(),
           api.getTransactions({ limit: 150 }),
+          api.getBeneficiaries(),
           api.getPaymentLinks(),
           api.getCards(),
           api.getMerchantKeys(),
           api.getCheckoutSessions(),
+          api.getWebhookLogs(),
         ]);
         setWalletsData(wRes);
         setTransactions(tRes.transactions);
+        setBeneficiaries(bRes.beneficiaries);
         setPaymentLinks(plRes.paymentLinks);
         setCards(cRes.cards);
         setSelectedCardId((prev) =>
           prev && cRes.cards.some((c) => c.id === prev) ? prev : cRes.cards[0]?.id ?? null
         );
-        if (cRes.cards[0]) setCardLimitDraft(cRes.cards[0].monthlyLimit);
+        if (cRes.cards[0]) {
+          setCardLimitDraft(cRes.cards[0].monthlyLimit);
+          setCardLabelDraft(cRes.cards[0].label);
+        }
         setMerchantSettings(mRes.settings);
         setWebhookInput(mRes.settings.webhookUrl);
         setCheckoutSessions(sRes.sessions);
+        setWebhookLogs(whRes.logs);
         await loadBackupsAndLogs(currentUser);
       } catch (err) {
         toast('err', err instanceof Error ? err.message : 'Failed to load backend data');
@@ -258,6 +317,7 @@ export default function App() {
   useEffect(() => {
     if (!selectedCard) return;
     setCardLimitDraft(selectedCard.monthlyLimit);
+    setCardLabelDraft(selectedCard.label);
     setRevealedCard(null);
   }, [selectedCard?.id]);
 
@@ -276,6 +336,7 @@ export default function App() {
     setNeedsSetup(false);
     setLang(profile.preferredLanguage);
     setActiveCurrency(profile.preferredCurrency);
+    setShowBalance(!profile.hideBalance);
     if (initialSecret) {
       setOneTimeSecret(initialSecret);
     }
@@ -309,6 +370,31 @@ export default function App() {
     }
   };
 
+  const handleSelectCurrency = async (curr: Currency) => {
+    setActiveCurrency(curr);
+    if (user && user.preferredCurrency !== curr) {
+      try {
+        const res = await api.updateProfile({ preferredCurrency: curr });
+        setUser(res.user);
+      } catch {
+        // Non-fatal
+      }
+    }
+  };
+
+  const handleToggleBalanceVisibility = async () => {
+    const nextShow = !showBalance;
+    setShowBalance(nextShow);
+    if (user) {
+      try {
+        const res = await api.updateProfile({ hideBalance: !nextShow });
+        setUser(res.user);
+      } catch {
+        // Non-fatal
+      }
+    }
+  };
+
   const handleSendMoney = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sendRecipient.trim() || !sendAmount || isNaN(Number(sendAmount))) return;
@@ -334,6 +420,44 @@ export default function App() {
     } finally {
       setIsProcessingSend(false);
     }
+  };
+
+  const handleCreateBeneficiary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBenName.trim() || !newBenHandle.trim()) return;
+    try {
+      const res = await api.createBeneficiary({
+        name: newBenName.trim(),
+        handleOrAccount: newBenHandle.trim(),
+        bankOrRail: newBenRail,
+        defaultCurrency: activeCurrency,
+      });
+      setBeneficiaries((prev) => [res.beneficiary, ...prev]);
+      setNewBenName('');
+      setNewBenHandle('');
+      setShowAddBenForm(false);
+      if (user) void loadBackupsAndLogs(user);
+      toast('ok', lang === 'ur' ? 'وصول کنندہ محفوظ ہو گیا' : 'Beneficiary saved');
+    } catch (err) {
+      toast('err', err instanceof Error ? err.message : 'Failed to save beneficiary');
+    }
+  };
+
+  const handleDeleteBeneficiary = async (id: string) => {
+    try {
+      await api.deleteBeneficiary(id);
+      setBeneficiaries((prev) => prev.filter((b) => b.id !== id));
+      if (user) void loadBackupsAndLogs(user);
+    } catch (err) {
+      toast('err', err instanceof Error ? err.message : 'Failed to delete beneficiary');
+    }
+  };
+
+  const handlePickBeneficiary = (b: Beneficiary) => {
+    setSendRecipient(b.handleOrAccount);
+    setSendRail(b.bankOrRail);
+    setActiveCurrency(b.defaultCurrency);
+    if (!sendNote) setSendNote(`Transfer to ${b.name}`);
   };
 
   const handleDeposit = async (e: React.FormEvent) => {
@@ -503,6 +627,21 @@ export default function App() {
     }
   };
 
+  const handleSaveCardLabel = async () => {
+    if (!selectedCard || cardLabelDraft.trim().length < 2) return;
+    setCardBusy(true);
+    try {
+      const res = await api.updateCard(selectedCard.id, { label: cardLabelDraft.trim() });
+      setCards((prev) => prev.map((c) => (c.id === selectedCard.id ? res.card : c)));
+      if (user) void loadBackupsAndLogs(user);
+      toast('ok', lang === 'ur' ? 'کارڈ کا نام تبدیل ہو گیا' : 'Card label updated');
+    } catch (err) {
+      toast('err', err instanceof Error ? err.message : 'Failed to rename card');
+    } finally {
+      setCardBusy(false);
+    }
+  };
+
   const handleToggleCardFlag = async (field: 'onlinePaymentsEnabled' | 'internationalEnabled') => {
     if (!selectedCard) return;
     try {
@@ -546,12 +685,16 @@ export default function App() {
     }
   };
 
-  const handleSaveMerchantSettings = async (modeOverride?: 'sandbox' | 'live') => {
+  const handleSaveMerchantSettings = async (
+    modeOverride?: 'sandbox' | 'live',
+    eventsOverride?: string[]
+  ) => {
     setMerchantBusy(true);
     try {
       const res = await api.updateMerchantSettings({
         webhookUrl: webhookInput.trim(),
         mode: modeOverride ?? merchantSettings?.mode ?? 'sandbox',
+        webhookEvents: eventsOverride ?? merchantSettings?.webhookEvents,
       });
       setMerchantSettings(res.settings);
       if (user) void loadBackupsAndLogs(user);
@@ -560,6 +703,30 @@ export default function App() {
       toast('err', err instanceof Error ? err.message : 'Failed to save merchant settings');
     } finally {
       setMerchantBusy(false);
+    }
+  };
+
+  const handleToggleWebhookEvent = async (ev: string) => {
+    const current = merchantSettings?.webhookEvents ?? [];
+    const next = current.includes(ev) ? current.filter((x) => x !== ev) : [...current, ev];
+    await handleSaveMerchantSettings(undefined, next);
+  };
+
+  const handleTestWebhook = async () => {
+    setWebhookTestBusy(true);
+    try {
+      const res = await api.testWebhook('webhook.test');
+      setWebhookLogs((prev) => [res.log, ...prev]);
+      if (user) void loadBackupsAndLogs(user);
+      if (res.log.status === 'delivered') {
+        toast('ok', `Webhook test delivered (HTTP ${res.log.httpStatus})`);
+      } else {
+        toast('err', res.error || 'Webhook endpoint did not return 2xx');
+      }
+    } catch (err) {
+      toast('err', err instanceof Error ? err.message : 'Webhook test failed');
+    } finally {
+      setWebhookTestBusy(false);
     }
   };
 
@@ -589,10 +756,23 @@ export default function App() {
       setCheckoutSessions((prev) => prev.map((s) => (s.id === id ? res.session : s)));
       setWalletsData({ wallets: res.wallets, metrics: res.metrics });
       await loadTransactions();
+      const whRes = await api.getWebhookLogs().catch(() => null);
+      if (whRes) setWebhookLogs(whRes.logs);
       if (user) void loadBackupsAndLogs(user);
       toast('ok', lang === 'ur' ? 'سیشن سیٹل ہو گیا اور رقم والٹ میں جمع ہو گئی' : 'Session settled & credited to wallet');
     } catch (err) {
       toast('err', err instanceof Error ? err.message : 'Settlement failed');
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    try {
+      await api.deleteCheckoutSession(id);
+      setCheckoutSessions((prev) => prev.filter((s) => s.id !== id));
+      if (user) void loadBackupsAndLogs(user);
+      toast('ok', lang === 'ur' ? 'چیک آؤٹ سیشن حذف کر دیا گیا' : 'Checkout session deleted');
+    } catch (err) {
+      toast('err', err instanceof Error ? err.message : 'Delete failed');
     }
   };
 
@@ -612,22 +792,36 @@ export default function App() {
     }
   };
 
-  const openPublicLink = (kind: 'pay' | 'checkout', id: string) => {
+  const openPublicLink = (kind: PublicRoute['kind'], id: string) => {
     window.history.pushState({}, '', `/${kind}/${encodeURIComponent(id)}`);
     setPublicRoute({ kind, id });
   };
 
+  const exitPublicRoute = () => {
+    window.history.pushState({}, '', '/');
+    setPublicRoute(null);
+    if (user) void loadAllWorkspaceData(user);
+  };
+
   if (publicRoute) {
+    if (publicRoute.kind === 'receipt') {
+      return <PublicReceipt receiptId={publicRoute.id} onExit={exitPublicRoute} />;
+    }
+    if (publicRoute.kind === 'me') {
+      return (
+        <PublicPayMe
+          handle={publicRoute.id}
+          onExit={exitPublicRoute}
+          onViewReceipt={(txnId) => openPublicLink('receipt', txnId)}
+        />
+      );
+    }
     return (
       <PublicCheckout
         kind={publicRoute.kind}
         targetId={publicRoute.id}
         lang={lang}
-        onExit={() => {
-          window.history.pushState({}, '', '/');
-          setPublicRoute(null);
-          if (user) void loadAllWorkspaceData(user);
-        }}
+        onExit={exitPublicRoute}
       />
     );
   }
@@ -665,6 +859,7 @@ export default function App() {
     { id: 'merchant', label: lang === 'ur' ? 'مرچنٹ و APIs' : 'Merchant & APIs', icon: Code2 },
     { id: 'transactions', label: lang === 'ur' ? 'لین دین کی ہسٹری' : 'Transactions', icon: History },
     { id: 'backups', label: lang === 'ur' ? 'بیک اپ و آڈٹ' : 'Backups', icon: Database },
+    { id: 'settings', label: lang === 'ur' ? 'سیٹنگز' : 'Settings', icon: Settings },
     { id: 'vercel-guide', label: lang === 'ur' ? 'ورسل اسٹیٹس' : 'Vercel Status', icon: FileCheck2 },
   ];
 
@@ -815,7 +1010,7 @@ export default function App() {
           {(['PKR', 'USD', 'EUR', 'AED'] as Currency[]).map((curr) => (
             <button
               key={curr}
-              onClick={() => setActiveCurrency(curr)}
+              onClick={() => void handleSelectCurrency(curr)}
               className={`px-2 py-1 rounded-md transition font-mono ${
                 activeCurrency === curr
                   ? 'bg-slate-800 text-emerald-400 font-bold shadow'
@@ -862,7 +1057,7 @@ export default function App() {
                     <span>{lang === 'ur' ? 'دستیاب رقم (کل بیلنس)' : 'Total Available Balance'}</span>
                   </div>
                   <button
-                    onClick={() => setShowBalance(!showBalance)}
+                    onClick={() => void handleToggleBalanceVisibility()}
                     className="text-slate-400 hover:text-slate-200 transition p-1"
                   >
                     {showBalance ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -1001,7 +1196,7 @@ export default function App() {
                 {(['PKR', 'USD', 'EUR', 'AED'] as Currency[]).map((c) => (
                   <div
                     key={c}
-                    onClick={() => setActiveCurrency(c)}
+                    onClick={() => void handleSelectCurrency(c)}
                     className={`cursor-pointer p-4 rounded-xl border transition ${
                       activeCurrency === c
                         ? 'bg-slate-800/90 border-emerald-500/50 shadow-md shadow-emerald-500/10'
@@ -1227,6 +1422,98 @@ export default function App() {
                   <span>{lang === 'ur' ? 'ابھی رقم منتقل کریں' : 'Confirm & Send Instantly'}</span>
                 </button>
               </form>
+
+              {/* Saved Beneficiaries Quick Picker */}
+              <div className="mt-6 pt-5 border-t border-slate-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{lang === 'ur' ? 'محفوظ شدہ وصول کنندگان' : 'Saved Beneficiaries'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddBenForm(!showAddBenForm)}
+                    className="text-[11px] font-semibold text-emerald-400 hover:text-emerald-300 flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>{lang === 'ur' ? 'نیا شامل کریں' : 'Add Contact'}</span>
+                  </button>
+                </div>
+
+                {showAddBenForm && (
+                  <form onSubmit={handleCreateBeneficiary} className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        required
+                        value={newBenName}
+                        onChange={(e) => setNewBenName(e.target.value)}
+                        placeholder={lang === 'ur' ? 'نام' : 'Name'}
+                        className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={newBenHandle}
+                        onChange={(e) => setNewBenHandle(e.target.value)}
+                        placeholder="Raast ID / IBAN"
+                        className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <select
+                        value={newBenRail}
+                        onChange={(e) => setNewBenRail(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                      >
+                        <option value="Raast">Raast</option>
+                        <option value="IBAN / 1Link">IBAN / 1Link</option>
+                        <option value="Zaynoor Tag">Zaynoor Tag</option>
+                        <option value="SWIFT">SWIFT</option>
+                      </select>
+                      <button
+                        type="submit"
+                        className="flex-1 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs"
+                      >
+                        {lang === 'ur' ? 'محفوظ کریں' : 'Save Contact'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {beneficiaries.map((b) => (
+                    <div
+                      key={b.id}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 transition text-xs"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handlePickBeneficiary(b)}
+                        className="text-left min-w-0 flex-1"
+                      >
+                        <div className="font-semibold text-white truncate">{b.name}</div>
+                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                          {b.handleOrAccount} • {b.bankOrRail} ({b.defaultCurrency})
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBeneficiary(b.id)}
+                        className="p-1 rounded bg-slate-900 text-rose-400 hover:bg-rose-950/50"
+                        title="Remove contact"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                  {beneficiaries.length === 0 && (
+                    <div className="text-[11px] text-slate-500 text-center py-2">
+                      {lang === 'ur' ? 'کوئی محفوظ وصول کنندہ موجود نہیں۔' : 'No saved contacts yet.'}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
 
             {/* Payment Links & Dynamic QR */}
@@ -1486,6 +1773,25 @@ export default function App() {
                     </button>
                   </div>
 
+                  {/* Inline Card Rename */}
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={cardLabelDraft}
+                      onChange={(e) => setCardLabelDraft(e.target.value)}
+                      placeholder={lang === 'ur' ? 'کارڈ کا نیا نام' : 'Rename card label'}
+                      className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSaveCardLabel}
+                      disabled={cardBusy}
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white"
+                    >
+                      {lang === 'ur' ? 'نام محفوظ کریں' : 'Rename'}
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-950 border border-slate-800">
                     <div className="flex items-center gap-3">
                       {selectedCard.frozen ? (
@@ -1668,9 +1974,19 @@ export default function App() {
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <div className="text-xs font-semibold text-white flex items-center gap-2">
-                  <Webhook className="w-4 h-4 text-cyan-400" />
-                  <span>{lang === 'ur' ? 'ویب ہک اینڈ پوائنٹ (Webhook URL)' : 'Webhook Endpoint URL'}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-white flex items-center gap-2">
+                    <Webhook className="w-4 h-4 text-cyan-400" />
+                    <span>{lang === 'ur' ? 'ویب ہک اینڈ پوائنٹ (Webhook URL)' : 'Webhook Endpoint URL'}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleTestWebhook}
+                    disabled={webhookTestBusy}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 text-[11px] font-semibold disabled:opacity-50"
+                  >
+                    {webhookTestBusy ? 'Sending Ping...' : lang === 'ur' ? 'ٹیسٹ پنگ بھیجیں' : 'Send Test Ping'}
+                  </button>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <input
@@ -1688,6 +2004,35 @@ export default function App() {
                     {lang === 'ur' ? 'محفوظ کریں' : 'Save Webhook'}
                   </button>
                 </div>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  {WEBHOOK_EVENT_OPTIONS.map((ev) => {
+                    const checked = merchantSettings?.webhookEvents?.includes(ev) ?? false;
+                    return (
+                      <label key={ev} className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => void handleToggleWebhookEvent(ev)}
+                          className="accent-emerald-500"
+                        />
+                        <span>{ev}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {webhookLogs.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800 space-y-1 max-h-28 overflow-y-auto">
+                    <div className="text-[10px] font-mono text-slate-400">Recent Webhook Deliveries</div>
+                    {webhookLogs.slice(0, 6).map((log) => (
+                      <div key={log.id} className="flex items-center justify-between gap-2 text-[10px] font-mono py-1 px-2 rounded bg-slate-900/70">
+                        <span className="truncate text-slate-300">{log.event} • {log.payloadSummary}</span>
+                        <span className={log.status === 'delivered' ? 'text-emerald-400 shrink-0' : 'text-rose-400 shrink-0'}>
+                          {log.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Checkout Session Builder */}
@@ -1766,6 +2111,14 @@ export default function App() {
                               Settle
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSession(s.id)}
+                            className="p-1 rounded bg-slate-800 text-rose-400 hover:bg-rose-950/50"
+                            title="Delete session"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         </div>
                       </div>
                     ))}
@@ -1797,7 +2150,7 @@ const res = await fetch('${typeof window !== 'undefined' ? window.location.origi
               </div>
             </div>
 
-            <HttpsApiDirectory lang={lang} />
+            <HttpsApiDirectory lang={lang} publicHandle={user.publicHandle} />
           </div>
         )}
 
@@ -1912,6 +2265,22 @@ const res = await fetch('${typeof window !== 'undefined' ? window.location.origi
             auditLogs={auditLogs}
             onRefresh={() => loadBackupsAndLogs(user)}
             onRestored={() => loadAllWorkspaceData(user)}
+          />
+        )}
+
+        {/* TAB 6.5: SETTINGS & PAY-ME */}
+        {activeTab === 'settings' && (
+          <SettingsTab
+            lang={lang}
+            user={user}
+            onUserUpdated={(updated) => {
+              setUser(updated);
+              setLang(updated.preferredLanguage);
+              setActiveCurrency(updated.preferredCurrency);
+              setShowBalance(!updated.hideBalance);
+              void loadBackupsAndLogs(updated);
+            }}
+            onOpenPayMe={(handle) => openPublicLink('me', handle)}
           />
         )}
 
@@ -2080,6 +2449,33 @@ const res = await fetch('${typeof window !== 'undefined' ? window.location.origi
               <div className="flex justify-between"><span className="text-slate-500">Date</span><span>{selectedReceipt.date}</span></div>
               <div className="flex justify-between"><span className="text-slate-500">Rail</span><span>{selectedReceipt.rail || 'Standard'}</span></div>
               <div className="flex justify-between"><span className="text-slate-500">Status</span><span className="text-emerald-400">{selectedReceipt.status}</span></div>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  copyToClipboard(
+                    `${window.location.origin}/receipt/${selectedReceipt.id}`,
+                    `rcpt-${selectedReceipt.id}`
+                  )
+                }
+                className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{copiedId === `rcpt-${selectedReceipt.id}` ? 'Copied Link' : 'Copy HTTPS Link'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = selectedReceipt.id;
+                  setSelectedReceipt(null);
+                  openPublicLink('receipt', id);
+                }}
+                className="flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Receipt</span>
+              </button>
             </div>
           </div>
         </div>

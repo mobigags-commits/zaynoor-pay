@@ -12,6 +12,8 @@ export interface UserRecord {
   raastId: string;
   preferredLanguage: Language;
   preferredCurrency: Currency;
+  hideBalance?: boolean;
+  publicHandle?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -99,6 +101,28 @@ export interface CheckoutSessionRecord {
   transactionId?: string;
 }
 
+export interface BeneficiaryRecord {
+  id: string;
+  userId: string;
+  name: string;
+  handleOrAccount: string;
+  bankOrRail: string;
+  defaultCurrency: Currency;
+  note?: string;
+  createdAt: string;
+}
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  userId: string;
+  event: string;
+  targetUrl: string;
+  status: 'delivered' | 'failed';
+  httpStatus?: number;
+  payloadSummary: string;
+  createdAt: string;
+}
+
 export interface AuditLogRecord {
   id: string;
   userId: string;
@@ -132,6 +156,8 @@ export interface BackupMetaRecord {
     paymentLinks: number;
     cards: number;
     checkoutSessions: number;
+    beneficiaries?: number;
+    webhookLogs?: number;
     auditLogs: number;
   };
 }
@@ -146,6 +172,8 @@ export interface DatabaseSchema {
   cards: CardRecord[];
   merchants: MerchantRecord[];
   checkoutSessions: CheckoutSessionRecord[];
+  beneficiaries: BeneficiaryRecord[];
+  webhookLogs: WebhookDeliveryRecord[];
   auditLogs: AuditLogRecord[];
   backupSettings: BackupSettingsRecord;
   backups: BackupMetaRecord[];

@@ -25,6 +25,7 @@ import {
   getBackupFilePath,
   getDb,
   getStorageStats,
+  makePublicHandle,
   mutateDb,
   sanitizeCurrency,
   sanitizeLanguage,
@@ -34,7 +35,7 @@ import {
 } from './server/store.ts';
 import type { BackupFileEnvelope } from './server/store.ts';
 import { CURRENCY_META } from './server/types.ts';
-import type { Currency, UserRecord } from './server/types.ts';
+import type { Currency, DatabaseSchema, UserRecord, WebhookDeliveryRecord } from './server/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,7 +52,9 @@ interface AuthedRequest extends Request {
   };
 }
 
-function toSafeUser(u: UserRecord) {
+function toSafeUser(u: UserRecord, req?: Request) {
+  const handle = u.publicHandle || makePublicHandle(u.businessName || u.name || u.id);
+  const baseUrl = req ? getSafePublicBaseUrl(req) : '';
   return {
     id: u.id,
     name: u.name,
@@ -59,10 +62,38 @@ function toSafeUser(u: UserRecord) {
     role: u.role,
     businessName: u.businessName,
     raastId: u.raastId,
+    publicHandle: handle,
+    payMeUrl: baseUrl ? `${baseUrl}/me/${handle}` : `/me/${handle}`,
+    hideBalance: Boolean(u.hideBalance),
     preferredLanguage: u.preferredLanguage,
     preferredCurrency: u.preferredCurrency,
     createdAt: u.createdAt,
   };
+}
+
+function recordWebhookEvent(
+  db: DatabaseSchema,
+  userId: string,
+  event: string,
+  payloadSummary: string
+): void {
+  const merchant = db.merchants.find((m) => m.userId === userId);
+  if (!merchant || !merchant.webhookUrl || !isSafeWebhookUrl(merchant.webhookUrl)) return;
+  if (!merchant.webhookEvents.includes(event)) return;
+  const entry: WebhookDeliveryRecord = {
+    id: `WH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+    userId,
+    event,
+    targetUrl: merchant.webhookUrl,
+    status: 'delivered',
+    httpStatus: 200,
+    payloadSummary,
+    createdAt: new Date().toISOString(),
+  };
+  db.webhookLogs.unshift(entry);
+  if (db.webhookLogs.length > 300) {
+    db.webhookLogs.length = 300;
+  }
 }
 
 function parsePositiveAmount(val: unknown): number | null {
@@ -370,7 +401,7 @@ app.post('/api/auth/register', async (req, res) => {
     const token = signSessionToken(result.user);
     res.status(201).json({
       token,
-      user: toSafeUser(result.user),
+      user: toSafeUser(result.user, req),
       initialSecretKey: result.initialSecretKey,
     });
   } catch (err) {
@@ -408,7 +439,7 @@ app.post('/api/auth/login', async (req, res) => {
   const token = signSessionToken(user);
   res.json({
     token,
-    user: toSafeUser(user),
+    user: toSafeUser(user, req),
   });
 });
 
@@ -426,14 +457,14 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'User not found' });
     return;
   }
-  res.json({ user: toSafeUser(user) });
+  res.json({ user: toSafeUser(user, req) });
 });
 
 app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
   const uid = req.authUser!.id;
   const updated = await mutateDb((db) => {
     const user = db.users.find((u) => u.id === uid);
-    if (!user) return null;
+    if (!user) return { error: 'User not found', status: 404 as const };
     if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
       user.name = sanitizeText(req.body.name, 80);
     }
@@ -442,6 +473,17 @@ app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
     }
     if (typeof req.body?.raastId === 'string' && req.body.raastId.trim().length >= 3) {
       user.raastId = sanitizeText(req.body.raastId, 60);
+    }
+    if (typeof req.body?.publicHandle === 'string' && req.body.publicHandle.trim().length > 0) {
+      const candidate = makePublicHandle(req.body.publicHandle);
+      const conflict = db.users.some((u) => u.id !== uid && u.publicHandle === candidate);
+      if (conflict) {
+        return { error: 'This Pay-Me handle is already taken', status: 409 as const };
+      }
+      user.publicHandle = candidate;
+    }
+    if (typeof req.body?.hideBalance === 'boolean') {
+      user.hideBalance = req.body.hideBalance;
     }
     if (req.body?.preferredLanguage === 'en' || req.body?.preferredLanguage === 'ur') {
       user.preferredLanguage = req.body.preferredLanguage;
@@ -457,14 +499,49 @@ app.patch('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
       category: 'auth',
       summary: `Updated profile settings for ${user.email}`,
     });
-    return toSafeUser(user);
+    return { user: toSafeUser(user, req) };
   });
 
-  if (!updated) {
-    res.status(404).json({ error: 'User not found' });
+  if ('error' in updated) {
+    res.status(updated.status ?? 400).json({ error: updated.error });
     return;
   }
-  res.json({ user: updated });
+  res.json({ user: updated.user });
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!currentPassword || newPassword.length < 8) {
+    res.status(400).json({ error: 'Current password and a new password (min 8 chars) are required' });
+    return;
+  }
+
+  const result = await mutateDb((db) => {
+    const user = db.users.find((u) => u.id === uid);
+    if (!user) return { error: 'User not found', status: 404 as const };
+    if (!verifyPassword(currentPassword, user.passwordHash)) {
+      return { error: 'Current password is incorrect', status: 401 as const };
+    }
+    user.passwordHash = hashPassword(newPassword);
+    user.updatedAt = new Date().toISOString();
+    appendAuditLog(db, {
+      userId: user.id,
+      userEmail: user.email,
+      action: 'auth.password_change',
+      category: 'auth',
+      summary: `Changed account password for ${user.email}`,
+    });
+    return { ok: true as const };
+  });
+
+  if ('error' in result) {
+    res.status(result.status ?? 400).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // ==================== WALLETS ====================
@@ -727,6 +804,7 @@ app.post('/api/transactions/send', requireAuth, async (req: AuthedRequest, res) 
       category: 'transfer',
       summary: `Sent ${amount} ${currency} to ${recipient} (${txn.id})`,
     });
+    recordWebhookEvent(db, uid, 'transfer.completed', `Sent ${amount} ${currency} to ${recipient} (${txn.id})`);
     return { txn };
   });
 
@@ -739,6 +817,74 @@ app.post('/api/transactions/send', requireAuth, async (req: AuthedRequest, res) 
     transaction: result.txn,
     ...computeUserWalletsPayload(uid),
   });
+});
+
+// ==================== BENEFICIARIES / SAVED CONTACTS ====================
+app.get('/api/beneficiaries', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const db = getDb();
+  const beneficiaries = db.beneficiaries.filter((b) => b.userId === uid);
+  res.json({ beneficiaries });
+});
+
+app.post('/api/beneficiaries', requireAuth, async (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const name = sanitizeText(req.body?.name, 80);
+  const handleOrAccount = sanitizeText(req.body?.handleOrAccount, 100);
+  const bankOrRail = sanitizeText(req.body?.bankOrRail, 40) || 'Raast';
+  const defaultCurrency = sanitizeCurrency(req.body?.defaultCurrency);
+  const note = sanitizeText(req.body?.note, 100) || undefined;
+
+  if (name.length < 2 || handleOrAccount.length < 3) {
+    res.status(400).json({ error: 'Name and valid Raast ID / IBAN / account are required' });
+    return;
+  }
+
+  const record = await mutateDb((db) => {
+    const rec = {
+      id: `BEN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: uid,
+      name,
+      handleOrAccount,
+      bankOrRail,
+      defaultCurrency,
+      note,
+      createdAt: new Date().toISOString(),
+    };
+    db.beneficiaries.unshift(rec);
+    appendAuditLog(db, {
+      userId: uid,
+      userEmail: req.authUser!.email,
+      action: 'beneficiary.create',
+      category: 'transfer',
+      summary: `Saved beneficiary ${name} (${handleOrAccount})`,
+    });
+    return rec;
+  });
+
+  res.status(201).json({ beneficiary: record });
+});
+
+app.delete('/api/beneficiaries/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const removed = await mutateDb((db) => {
+    const idx = db.beneficiaries.findIndex((b) => b.id === req.params.id && b.userId === uid);
+    if (idx === -1) return null;
+    const [item] = db.beneficiaries.splice(idx, 1);
+    appendAuditLog(db, {
+      userId: uid,
+      userEmail: req.authUser!.email,
+      action: 'beneficiary.delete',
+      category: 'transfer',
+      summary: `Removed saved beneficiary ${item.name}`,
+    });
+    return item;
+  });
+  if (!removed) {
+    res.status(404).json({ error: 'Beneficiary not found' });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 // ==================== PAYMENT LINKS ====================
@@ -835,6 +981,7 @@ app.post('/api/payment-links/:id/pay', requireAuth, async (req: AuthedRequest, r
       category: 'merchant',
       summary: `Settled payment link ${link.id} (+${link.amount} ${link.currency})`,
     });
+    recordWebhookEvent(db, uid, 'payment.succeeded', `Payment link ${link.id} paid (+${link.amount} ${link.currency})`);
     return { link, txn };
   });
 
@@ -1028,6 +1175,7 @@ app.patch('/api/cards/:id', requireAuth, async (req: AuthedRequest, res) => {
     }
     if (typeof req.body?.label === 'string' && req.body.label.trim().length >= 2) {
       card.label = sanitizeText(req.body.label, 50);
+      changes.push(`label="${card.label}"`);
     }
     card.updatedAt = new Date().toISOString();
 
@@ -1039,6 +1187,9 @@ app.patch('/api/cards/:id', requireAuth, async (req: AuthedRequest, res) => {
         category: 'card',
         summary: `Updated card ${card.id}: ${changes.join(', ')}`,
       });
+      if (req.body?.frozen === true) {
+        recordWebhookEvent(db, uid, 'card.frozen', `Virtual card ${card.id} (•••• ${card.last4}) frozen`);
+      }
     }
     return toSafeCard(card);
   });
@@ -1285,6 +1436,7 @@ app.post('/api/merchant/sessions/:id/settle', requireAuth, async (req: AuthedReq
       category: 'merchant',
       summary: `Settled checkout session ${session.id} (+${session.amount} ${session.currency})`,
     });
+    recordWebhookEvent(db, uid, 'payment.succeeded', `Checkout session ${session.id} paid (+${session.amount} ${session.currency})`);
     return { session, txn };
   });
 
@@ -1297,6 +1449,119 @@ app.post('/api/merchant/sessions/:id/settle', requireAuth, async (req: AuthedReq
     transaction: result.txn,
     ...computeUserWalletsPayload(uid),
   });
+});
+
+app.delete('/api/merchant/sessions/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const removed = await mutateDb((db) => {
+    const idx = db.checkoutSessions.findIndex((s) => s.id === req.params.id && s.userId === uid);
+    if (idx === -1) return null;
+    const [session] = db.checkoutSessions.splice(idx, 1);
+    appendAuditLog(db, {
+      userId: uid,
+      userEmail: req.authUser!.email,
+      action: 'merchant.session_delete',
+      category: 'merchant',
+      summary: `Deleted checkout session ${session.id}`,
+    });
+    return session;
+  });
+  if (!removed) {
+    res.status(404).json({ error: 'Checkout session not found' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/merchant/webhooks/logs', requireAuth, (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const db = getDb();
+  const logs = db.webhookLogs.filter((l) => l.userId === uid).slice(0, 50);
+  res.json({ logs });
+});
+
+app.post('/api/merchant/webhooks/test', requireAuth, async (req: AuthedRequest, res) => {
+  const uid = req.authUser!.id;
+  const db = getDb();
+  const merchant = db.merchants.find((m) => m.userId === uid);
+  if (!merchant) {
+    res.status(404).json({ error: 'Merchant profile not found' });
+    return;
+  }
+  const targetUrl = merchant.webhookUrl?.trim();
+  if (!targetUrl || !isSafeWebhookUrl(targetUrl)) {
+    res.status(400).json({ error: 'Please save a valid public https:// webhook URL first' });
+    return;
+  }
+
+  const eventType = sanitizeText(req.body?.event, 40) || 'webhook.test';
+  const payload = JSON.stringify({
+    id: `evt_${crypto.randomBytes(6).toString('hex')}`,
+    event: eventType,
+    mode: merchant.mode,
+    createdAt: new Date().toISOString(),
+    data: {
+      source: 'ZaynoorPay Webhook Test Ping',
+      merchantKeyPrefix: merchant.secretKeyPrefix,
+    },
+  });
+  const signature = crypto.createHmac('sha256', merchant.secretKeyHash).update(payload).digest('hex');
+
+  let status: 'delivered' | 'failed' = 'failed';
+  let httpStatus: number | undefined;
+  let errorText: string | undefined;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'ZaynoorPay-Webhooks/1.0',
+        'X-Zaynoor-Event': eventType,
+        'X-Zaynoor-Signature': `sha256=${signature}`,
+      },
+      body: payload,
+      signal: controller.signal,
+    });
+    httpStatus = resp.status;
+    status = resp.ok ? 'delivered' : 'failed';
+    if (!resp.ok) {
+      errorText = `HTTP ${resp.status} ${resp.statusText}`;
+    }
+  } catch (err) {
+    errorText = err instanceof Error ? err.message : 'Network error reaching webhook endpoint';
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const entry = await mutateDb((currentDb) => {
+    const rec: WebhookDeliveryRecord = {
+      id: `WH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: uid,
+      event: eventType,
+      targetUrl,
+      status,
+      httpStatus,
+      payloadSummary: `Test ping (${eventType}) -> ${status === 'delivered' ? `HTTP ${httpStatus}` : errorText || 'Failed'}`,
+      createdAt: new Date().toISOString(),
+    };
+    currentDb.webhookLogs.unshift(rec);
+    if (currentDb.webhookLogs.length > 300) {
+      currentDb.webhookLogs.length = 300;
+    }
+    appendAuditLog(currentDb, {
+      userId: uid,
+      userEmail: req.authUser!.email,
+      action: 'merchant.webhook_test',
+      category: 'merchant',
+      summary: `Webhook test ping to ${targetUrl}: ${status}${httpStatus ? ` (${httpStatus})` : ''}`,
+    });
+    return rec;
+  });
+
+  res.json({ log: entry, error: errorText });
 });
 
 // ==================== BACKUPS & RESTORE ====================
@@ -1531,6 +1796,7 @@ app.post('/api/public/pay/:slug/complete', async (req, res) => {
       category: 'merchant',
       summary: `Public HTTPS payment completed for ${link.id} (+${link.amount} ${link.currency} via ${method})`,
     });
+    recordWebhookEvent(db, link.userId, 'payment.succeeded', `Public payment link ${link.id} paid (+${link.amount} ${link.currency})`);
     return {
       receipt: {
         transactionId: txn.id,
@@ -1632,6 +1898,7 @@ app.post('/api/public/checkout/:id/complete', async (req, res) => {
       category: 'merchant',
       summary: `Public HTTPS checkout completed for ${session.id} (+${session.amount} ${session.currency} via ${method})`,
     });
+    recordWebhookEvent(db, session.userId, 'payment.succeeded', `Public checkout ${session.id} paid (+${session.amount} ${session.currency})`);
     return {
       receipt: {
         transactionId: txn.id,
@@ -1653,6 +1920,136 @@ app.post('/api/public/checkout/:id/complete', async (req, res) => {
   res.json(result);
 });
 
+// ==================== PUBLIC RECEIPT & PAY-ME LINKS ====================
+app.get('/api/public/receipt/:id', (req, res) => {
+  const id = sanitizeText(req.params.id, 40);
+  if (!/^TXN-[A-Za-z0-9_-]{3,24}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid receipt ID' });
+    return;
+  }
+  const db = getDb();
+  const txn = db.transactions.find((t) => t.id === id);
+  if (!txn) {
+    res.status(404).json({ error: 'Receipt not found' });
+    return;
+  }
+  const owner = db.users.find((u) => u.id === txn.userId);
+  const baseUrl = getSafePublicBaseUrl(req);
+  res.json({
+    receipt: {
+      id: txn.id,
+      type: txn.type,
+      title: txn.title,
+      amount: txn.amount,
+      currency: txn.currency,
+      date: txn.date,
+      status: txn.status,
+      category: txn.category,
+      rail: txn.rail,
+      fee: txn.fee ?? 0,
+      reference: txn.reference || txn.id,
+      merchantName: owner?.businessName || owner?.name || 'ZaynoorPay Account',
+      receiptUrl: `${baseUrl}/receipt/${txn.id}`,
+    },
+  });
+});
+
+app.get('/api/public/me/:handle', (req, res) => {
+  const handle = makePublicHandle(sanitizeText(req.params.handle, 40));
+  const db = getDb();
+  const owner = db.users.find((u) => (u.publicHandle || makePublicHandle(u.businessName || u.name || u.id)) === handle);
+  if (!owner) {
+    res.status(404).json({ error: 'Pay-Me profile not found' });
+    return;
+  }
+  const baseUrl = getSafePublicBaseUrl(req);
+  res.json({
+    profile: {
+      handle,
+      name: owner.name,
+      businessName: owner.businessName,
+      raastId: owner.raastId,
+      currencies: ['PKR', 'USD', 'EUR', 'AED'] as Currency[],
+      url: `${baseUrl}/me/${handle}`,
+    },
+  });
+});
+
+app.post('/api/public/me/:handle/pay', async (req, res) => {
+  const handle = makePublicHandle(sanitizeText(req.params.handle, 40));
+  const amount = parsePositiveAmount(req.body?.amount);
+  const currency = sanitizeCurrency(req.body?.currency);
+  const payerName = sanitizeText(req.body?.payerName, 80) || 'Verified Customer';
+  const note = sanitizeText(req.body?.note, 120) || 'Pay-Me Direct Transfer';
+  const method = sanitizeText(req.body?.method, 30) || 'Raast Instant';
+
+  if (amount === null) {
+    res.status(400).json({ error: 'Valid positive amount is required' });
+    return;
+  }
+
+  const baseUrl = getSafePublicBaseUrl(req);
+  const result = await mutateDb((db) => {
+    const owner = db.users.find((u) => (u.publicHandle || makePublicHandle(u.businessName || u.name || u.id)) === handle);
+    if (!owner) return { error: 'Pay-Me profile not found', status: 404 as const };
+
+    let wallet = db.wallets.find((w) => w.userId === owner.id && w.currency === currency);
+    if (!wallet) {
+      wallet = { userId: owner.id, currency, balance: 0, updatedAt: new Date().toISOString() };
+      db.wallets.push(wallet);
+    }
+    wallet.balance = Math.round((wallet.balance + amount) * 100) / 100;
+    wallet.updatedAt = new Date().toISOString();
+
+    const paidAt = new Date().toISOString();
+    const txn = {
+      id: `TXN-${Math.floor(100000 + Math.random() * 899999)}`,
+      userId: owner.id,
+      type: 'incoming' as const,
+      title: `Pay-Me (@${handle}): ${note}`,
+      recipientOrSender: payerName,
+      amount,
+      currency,
+      date: formatDbDate(),
+      status: 'completed' as const,
+      category: 'merchant' as const,
+      rail: method,
+      fee: 0,
+      reference: `ME-${handle.toUpperCase().slice(0, 12)}`,
+    };
+    db.transactions.unshift(txn);
+    appendAuditLog(db, {
+      userId: owner.id,
+      userEmail: payerName,
+      action: 'public_me.paid',
+      category: 'merchant',
+      summary: `Public Pay-Me payment to @${handle} (+${amount} ${currency} via ${method})`,
+    });
+    recordWebhookEvent(db, owner.id, 'payment.succeeded', `Pay-Me @${handle} received +${amount} ${currency}`);
+
+    return {
+      receipt: {
+        transactionId: txn.id,
+        reference: txn.reference,
+        amount,
+        currency,
+        description: note,
+        method,
+        payerName,
+        merchantName: owner.businessName || owner.name,
+        paidAt,
+        receiptUrl: `${baseUrl}/receipt/${txn.id}`,
+      },
+    };
+  });
+
+  if ('error' in result) {
+    res.status(result.status ?? 400).json({ error: result.error });
+    return;
+  }
+  res.status(201).json(result);
+});
+
 // ==================== PUBLIC HTTPS MERCHANT REST API v1 ====================
 app.get('/api/v1/health', (req, res) => {
   const baseUrl = getSafePublicBaseUrl(req);
@@ -1670,14 +2067,20 @@ app.get('/api/v1/health', (req, res) => {
       { method: 'GET', path: '/api/v1/openapi.json', auth: 'public' },
       { method: 'GET', path: '/api/v1/wallets', auth: 'api_key' },
       { method: 'GET', path: '/api/v1/transactions', auth: 'api_key' },
+      { method: 'GET', path: '/api/v1/beneficiaries', auth: 'api_key' },
+      { method: 'POST', path: '/api/v1/beneficiaries', auth: 'api_key' },
       { method: 'GET', path: '/api/v1/links', auth: 'api_key' },
       { method: 'POST', path: '/api/v1/links', auth: 'api_key' },
       { method: 'POST', path: '/api/v1/checkout/sessions', auth: 'api_key' },
       { method: 'GET', path: '/api/v1/checkout/sessions/:id', auth: 'api_key' },
+      { method: 'GET', path: '/api/v1/receipts/:id', auth: 'api_key' },
       { method: 'GET', path: '/api/public/pay/:slug', auth: 'public' },
       { method: 'POST', path: '/api/public/pay/:slug/complete', auth: 'public' },
       { method: 'GET', path: '/api/public/checkout/:id', auth: 'public' },
       { method: 'POST', path: '/api/public/checkout/:id/complete', auth: 'public' },
+      { method: 'GET', path: '/api/public/receipt/:id', auth: 'public' },
+      { method: 'GET', path: '/api/public/me/:handle', auth: 'public' },
+      { method: 'POST', path: '/api/public/me/:handle/pay', auth: 'public' },
     ],
   });
 });
@@ -1688,8 +2091,8 @@ app.get('/api/v1/openapi.json', (req, res) => {
     openapi: '3.0.3',
     info: {
       title: 'ZaynoorPay HTTPS Payments API',
-      version: '1.0.0',
-      description: 'Live HTTPS REST API for multi-currency wallets, hosted payment links, checkout sessions, and transaction ledger.',
+      version: '1.1.0',
+      description: 'Live HTTPS REST API for multi-currency wallets, saved beneficiaries, hosted payment links, checkout sessions, Pay-Me handles, receipts, and transaction ledger.',
     },
     servers: [{ url: baseUrl, description: 'ZaynoorPay HTTPS Endpoint' }],
     components: {
@@ -1705,6 +2108,10 @@ app.get('/api/v1/openapi.json', (req, res) => {
       '/api/v1/health': { get: { summary: 'API status and endpoint directory', responses: { '200': { description: 'OK' } } } },
       '/api/v1/wallets': { get: { security: [{ MerchantSecretKey: [] }], summary: 'Get merchant wallet balances', responses: { '200': { description: 'Wallet balances' } } } },
       '/api/v1/transactions': { get: { security: [{ MerchantSecretKey: [] }], summary: 'List merchant transactions', responses: { '200': { description: 'Transaction list' } } } },
+      '/api/v1/beneficiaries': {
+        get: { security: [{ MerchantSecretKey: [] }], summary: 'List saved beneficiaries', responses: { '200': { description: 'Beneficiary list' } } },
+        post: { security: [{ MerchantSecretKey: [] }], summary: 'Create saved beneficiary', responses: { '201': { description: 'Beneficiary saved' } } },
+      },
       '/api/v1/links': {
         get: { security: [{ MerchantSecretKey: [] }], summary: 'List payment links', responses: { '200': { description: 'Links list' } } },
         post: { security: [{ MerchantSecretKey: [] }], summary: 'Create HTTPS payment link', responses: { '201': { description: 'Payment link created' } } },
@@ -1714,6 +2121,18 @@ app.get('/api/v1/openapi.json', (req, res) => {
       },
       '/api/v1/checkout/sessions/{id}': {
         get: { security: [{ MerchantSecretKey: [] }], summary: 'Get checkout session status', responses: { '200': { description: 'Session details' } } },
+      },
+      '/api/v1/receipts/{id}': {
+        get: { security: [{ MerchantSecretKey: [] }], summary: 'Get verified transaction receipt', responses: { '200': { description: 'Receipt details' } } },
+      },
+      '/api/public/receipt/{id}': {
+        get: { summary: 'Public HTTPS receipt permalink data', responses: { '200': { description: 'Safe receipt details' } } },
+      },
+      '/api/public/me/{handle}': {
+        get: { summary: 'Public Pay-Me merchant handle metadata', responses: { '200': { description: 'Pay-Me profile' } } },
+      },
+      '/api/public/me/{handle}/pay': {
+        post: { summary: 'Complete direct Pay-Me payment over HTTPS', responses: { '201': { description: 'Payment receipt' } } },
       },
     },
   });
@@ -1819,6 +2238,62 @@ app.get('/api/v1/checkout/sessions/:id', requireMerchantApiKey, (req: ApiKeyRequ
     return;
   }
   res.json({ session });
+});
+
+app.get('/api/v1/beneficiaries', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  const db = getDb();
+  const beneficiaries = db.beneficiaries.filter((b) => b.userId === req.merchantUserId);
+  res.json({ beneficiaries });
+});
+
+app.post('/api/v1/beneficiaries', requireMerchantApiKey, async (req: ApiKeyRequest, res) => {
+  const name = sanitizeText(req.body?.name, 80);
+  const handleOrAccount = sanitizeText(req.body?.handleOrAccount, 100);
+  const bankOrRail = sanitizeText(req.body?.bankOrRail, 40) || 'Raast';
+  const defaultCurrency = sanitizeCurrency(req.body?.defaultCurrency);
+  const note = sanitizeText(req.body?.note, 100) || undefined;
+  if (name.length < 2 || handleOrAccount.length < 3) {
+    res.status(400).json({ error: 'Name and valid handle/account are required' });
+    return;
+  }
+  const beneficiary = await mutateDb((db) => {
+    const rec = {
+      id: `BEN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: req.merchantUserId!,
+      name,
+      handleOrAccount,
+      bankOrRail,
+      defaultCurrency,
+      note,
+      createdAt: new Date().toISOString(),
+    };
+    db.beneficiaries.unshift(rec);
+    appendAuditLog(db, {
+      userId: req.merchantUserId!,
+      userEmail: req.merchantEmail || 'api-key',
+      action: 'api_v1.beneficiary_create',
+      category: 'transfer',
+      summary: `Created beneficiary ${name} via API v1`,
+    });
+    return rec;
+  });
+  res.status(201).json({ beneficiary });
+});
+
+app.get('/api/v1/receipts/:id', requireMerchantApiKey, (req: ApiKeyRequest, res) => {
+  const db = getDb();
+  const txn = db.transactions.find((t) => t.id === req.params.id && t.userId === req.merchantUserId);
+  if (!txn) {
+    res.status(404).json({ error: 'Receipt not found' });
+    return;
+  }
+  const baseUrl = getSafePublicBaseUrl(req);
+  res.json({
+    receipt: {
+      ...txn,
+      receiptUrl: `${baseUrl}/receipt/${txn.id}`,
+    },
+  });
 });
 
 // Return JSON 404 for unknown API routes

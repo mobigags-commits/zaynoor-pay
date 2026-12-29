@@ -5,9 +5,10 @@ import type { Language } from '../types';
 
 interface HttpsApiDirectoryProps {
   lang: Language;
+  publicHandle?: string;
 }
 
-export const HttpsApiDirectory: React.FC<HttpsApiDirectoryProps> = ({ lang }) => {
+export const HttpsApiDirectory: React.FC<HttpsApiDirectoryProps> = ({ lang, publicHandle }) => {
   const [info, setInfo] = useState<{
     baseUrl: string;
     openApiSpec: string;
@@ -58,6 +59,7 @@ export const HttpsApiDirectory: React.FC<HttpsApiDirectoryProps> = ({ lang }) =>
   const origin = info?.baseUrl || (typeof window !== 'undefined' ? window.location.origin : '');
   const quickLinks = [
     { label: 'HTTPS Base URL', url: origin, id: 'base' },
+    ...(publicHandle ? [{ label: `Personal Pay-Me Link (@${publicHandle})`, url: `${origin}/me/${publicHandle}`, id: 'payme' }] : []),
     { label: 'REST API v1 Health', url: `${origin}/api/v1/health`, id: 'health' },
     { label: 'OpenAPI 3.0 Spec (JSON)', url: `${origin}/api/v1/openapi.json`, id: 'openapi' },
     { label: 'XML Sitemap (Google SEO)', url: `${origin}/sitemap.xml`, id: 'sitemap' },
@@ -98,7 +100,7 @@ export const HttpsApiDirectory: React.FC<HttpsApiDirectoryProps> = ({ lang }) =>
               <div className="font-mono text-[11px] text-emerald-300 truncate">{item.url}</div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              {item.id !== 'base' && (
+              {item.id !== 'base' && item.id !== 'payme' && (
                 <button
                   type="button"
                   onClick={() => testEndpoint(item.id === 'health' ? '/api/v1/health' : item.id === 'openapi' ? '/api/v1/openapi.json' : item.id === 'sitemap' ? '/sitemap.xml' : '/robots.txt')}

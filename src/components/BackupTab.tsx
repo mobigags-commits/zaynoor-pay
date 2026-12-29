@@ -446,7 +446,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                         </span>
                       </td>
                       <td className="p-4 font-mono text-[11px] text-slate-300">
-                        U:{b.counts.users} • T:{b.counts.transactions} • L:{b.counts.paymentLinks} • C:{b.counts.cards}
+                        U:{b.counts.users} • T:{b.counts.transactions} • L:{b.counts.paymentLinks} • C:{b.counts.cards} • B:{b.counts.beneficiaries ?? 0} • W:{b.counts.webhookLogs ?? 0}
                       </td>
                       <td className="p-4 font-mono text-slate-300">{formatBytes(b.sizeBytes)}</td>
                       <td className="p-4 font-mono text-[11px] text-slate-400">

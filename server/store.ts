@@ -44,6 +44,8 @@ function createEmptyDb(): DatabaseSchema {
     cards: [],
     merchants: [],
     checkoutSessions: [],
+    beneficiaries: [],
+    webhookLogs: [],
     auditLogs: [],
     backupSettings: {
       autoBackupEnabled: true,
@@ -109,6 +111,8 @@ function loadDbFromDisk(): DatabaseSchema {
       cards: Array.isArray(parsed.cards) ? parsed.cards : [],
       merchants: Array.isArray(parsed.merchants) ? parsed.merchants : [],
       checkoutSessions: Array.isArray(parsed.checkoutSessions) ? parsed.checkoutSessions : [],
+      beneficiaries: Array.isArray(parsed.beneficiaries) ? parsed.beneficiaries : [],
+      webhookLogs: Array.isArray(parsed.webhookLogs) ? parsed.webhookLogs : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     };
   } catch (err) {
@@ -191,11 +195,36 @@ export function appendAuditLog(
   }
 }
 
+export function makePublicHandle(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+  if (cleaned.length >= 3) return cleaned;
+  return `zp-${crypto.randomBytes(3).toString('hex')}`;
+}
+
 export function seedStarterWorkspaceForUser(db: DatabaseSchema, user: UserRecord): {
   initialPublishableKey: string;
   initialSecretKey: string;
 } {
   const nowIso = new Date().toISOString();
+
+  if (typeof user.hideBalance !== 'boolean') {
+    user.hideBalance = false;
+  }
+  if (!user.publicHandle) {
+    const base = makePublicHandle(user.businessName || user.name || user.email.split('@')[0] || 'merchant');
+    let candidate = base;
+    let suffix = 1;
+    while (db.users.some((u) => u.id !== user.id && u.publicHandle === candidate)) {
+      candidate = `${base.slice(0, 27)}-${suffix++}`;
+    }
+    user.publicHandle = candidate;
+  }
 
   // Seed multi-currency wallets
   const starterBalances: Array<{ currency: Currency; balance: number }> = [
@@ -337,6 +366,30 @@ export function seedStarterWorkspaceForUser(db: DatabaseSchema, user: UserRecord
     updatedAt: nowIso,
   });
 
+  // Seed 2 starter saved beneficiaries for quick transfers
+  db.beneficiaries.push(
+    {
+      id: `BEN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: user.id,
+      name: 'Ahmed Raza',
+      handleOrAccount: '03001234567@raast',
+      bankOrRail: 'Raast',
+      defaultCurrency: 'PKR',
+      note: 'Allied Bank supplier',
+      createdAt: nowIso,
+    },
+    {
+      id: `BEN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: user.id,
+      name: 'Zaynoor Telecom API',
+      handleOrAccount: 'PK36ZNOR0000001234567890',
+      bankOrRail: 'SWIFT / IBAN',
+      defaultCurrency: 'PKR',
+      note: 'Mobile topup settlement',
+      createdAt: nowIso,
+    }
+  );
+
   return { initialPublishableKey, initialSecretKey };
 }
 
@@ -429,6 +482,8 @@ export function createBackupSnapshot(
       paymentLinks: db.paymentLinks.length,
       cards: db.cards.length,
       checkoutSessions: db.checkoutSessions.length,
+      beneficiaries: db.beneficiaries.length,
+      webhookLogs: db.webhookLogs.length,
       auditLogs: db.auditLogs.length,
     },
   };
@@ -547,6 +602,8 @@ export function applyBackupEnvelopeToDb(
   db.cards = Array.isArray(incoming.cards) ? incoming.cards : [];
   db.merchants = Array.isArray(incoming.merchants) ? incoming.merchants : [];
   db.checkoutSessions = Array.isArray(incoming.checkoutSessions) ? incoming.checkoutSessions : [];
+  db.beneficiaries = Array.isArray(incoming.beneficiaries) ? incoming.beneficiaries : [];
+  db.webhookLogs = Array.isArray(incoming.webhookLogs) ? incoming.webhookLogs : [];
   db.auditLogs = Array.isArray(incoming.auditLogs) ? incoming.auditLogs : [];
   if (incoming.backupSettings) {
     db.backupSettings = {
